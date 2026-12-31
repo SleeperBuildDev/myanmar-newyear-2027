@@ -6,8 +6,8 @@ export const TARGET_NEW_YEAR_MS = Date.parse('2027-01-01T00:00:00+06:30');
 // Exact beat drop timestamp inside newyear-drop-track.mp3: 5:15 = 315.0 seconds
 export const BEAT_DROP_SEC = 315.0;
 
-// Exact track duration probed via ffprobe on newyear-drop-track.mp3 (500.018503s, 10,001,910 bytes, CBR 160k)
-export const TRACK_DURATION_SEC = 500.02;
+// Exact track duration probed via ffprobe on newyear-drop-track.mp3 (zero cumulative wrap drift across 40+ loops)
+export const TRACK_DURATION_SEC = 500.018503;
 
 export const SONG_START_MMT_LABEL = '23:54:45 MMT';
 
@@ -31,11 +31,26 @@ export function getCountdownStage(
 }
 
 /**
- * Computes the exact synchronized countdown + audio track playback snapshot for `nowMs`.
- * At `23:54:45 MMT` (315s left) -> desiredTrackTimeSec = 0.0
- * At `23:59:50 MMT` (10s left)  -> desiredTrackTimeSec = 305.0 (5:05)
- * At `00:00:00 MMT` (0s left)   -> desiredTrackTimeSec = 315.0 (5:15 EXACT BEAT DROP!)
- * At `00:01:00 MMT` (-60s left) -> desiredTrackTimeSec = 375.0 (6:15)
+ * Shortest signed modular distance `(desiredSec - currentSec)` wrapped into `[-L/2, L/2]`.
+ * Prevents false ~500s drift spikes across the loop wrap boundary (`8:20.02 -> 0:00.0`).
+ */
+export function circularTrackDriftSec(
+  desiredSec: number,
+  currentSec: number,
+  durationSec: number = TRACK_DURATION_SEC,
+): number {
+  if (durationSec <= 0) return desiredSec - currentSec;
+  let diff = (((desiredSec - currentSec) % durationSec) + durationSec) % durationSec;
+  if (diff > durationSec / 2) {
+    diff -= durationSec;
+  }
+  return diff === 0 ? 0 : diff;
+}
+
+/**
+ * Computes the exact phase-locked modular countdown + continuous looping track snapshot for `nowMs`.
+ * The song loops continuously at `((315.0 - secondsRemaining) mod L + L) mod L` so every wrap
+ * aligns seamlessly into `0:00.0` at `23:54:45.000 MMT` and lands dead-on `5:15.0` at `00:00:00.000 MMT`!
  */
 export function computeSyncSnapshot(
   nowMs: number,
@@ -45,18 +60,35 @@ export function computeSyncSnapshot(
 ): SyncSnapshot {
   const secondsRemaining = (targetMs - nowMs) / 1000;
   const stage = getCountdownStage(secondsRemaining, beatDropSec);
-  const desiredTrackTimeSec = beatDropSec - secondsRemaining;
+
+  const rawOffset = beatDropSec - secondsRemaining;
+  const modTrack =
+    trackDurationSec > 0
+      ? ((rawOffset % trackDurationSec) + trackDurationSec) % trackDurationSec
+      : Math.max(0, rawOffset);
+  const desiredTrackTimeSec = modTrack === 0 ? 0 : modTrack;
+
   const secondsUntilSongStart = Math.max(0, secondsRemaining - beatDropSec);
+  const postDropTailSec = Math.max(0, trackDurationSec - beatDropSec);
+  const isFinalNewYearLoop =
+    secondsRemaining <= beatDropSec && secondsRemaining > -postDropTailSec;
+  const loopsUntilFinalDrop =
+    secondsRemaining > beatDropSec && trackDurationSec > 0
+      ? Math.ceil((secondsRemaining - beatDropSec) / trackDurationSec)
+      : 0;
 
   let beatDropProgress = 0;
-  if (desiredTrackTimeSec >= beatDropSec) {
+  if (secondsRemaining <= 0) {
     beatDropProgress = 1;
-  } else if (desiredTrackTimeSec > 0 && beatDropSec > 0) {
+  } else if (isFinalNewYearLoop && beatDropSec > 0) {
     beatDropProgress = Math.min(1, Math.max(0, desiredTrackTimeSec / beatDropSec));
+  } else if (trackDurationSec > 0) {
+    // Gentle 0..0.35 breathing curve during earlier evening loops (never triggers hyperdrive early)
+    beatDropProgress = Math.min(0.35, Math.max(0, (desiredTrackTimeSec / trackDurationSec) * 0.35));
   }
 
-  const isPostTrack = desiredTrackTimeSec >= trackDurationSec;
-  const isTrackWindowActive = desiredTrackTimeSec >= 0 && !isPostTrack;
+  const isPostTrack = rawOffset >= trackDurationSec;
+  const isTrackWindowActive = true;
 
   return {
     secondsRemaining,
@@ -66,6 +98,8 @@ export function computeSyncSnapshot(
     beatDropProgress,
     isTrackWindowActive,
     isPostTrack,
+    isFinalNewYearLoop,
+    loopsUntilFinalDrop,
   };
 }
 

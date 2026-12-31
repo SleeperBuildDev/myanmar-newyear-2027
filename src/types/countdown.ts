@@ -42,14 +42,18 @@ export interface SyncSnapshot {
   /** Positive before midnight, 0 at exact 00:00:00 MMT, negative after midnight */
   secondsRemaining: number;
   stage: CountdownStage;
-  /** Exact track timestamp in seconds (`beatDropSec - secondsRemaining`); < 0 before 23:54:45 MMT */
+  /** Exact phase-locked modular track position in [0, TRACK_DURATION_SEC) */
   desiredTrackTimeSec: number;
-  /** Seconds remaining until song starts at 23:54:45 MMT (clamped >= 0) */
+  /** Seconds remaining until the final New Year loop starts at 23:54:45 MMT (clamped >= 0) */
   secondsUntilSongStart: number;
-  /** 0 before 23:54:45 MMT, smoothly ramps 0..1 across the 5:15 buildup, 1 at/after midnight drop */
+  /** 0..1 across final 5:15 buildup (1 at/after drop); gentle 0..0.35 breath during earlier loops */
   beatDropProgress: number;
-  /** True while synced playback time lies within [0, TRACK_DURATION_SEC) */
+  /** Always true while continuous phase-locked looping is active */
   isTrackWindowActive: boolean;
-  /** True once synced playback time >= TRACK_DURATION_SEC (after 00:03:05 MMT) */
+  /** True once past the official post-drop track tail (after 00:03:05.02 MMT) */
   isPostTrack: boolean;
+  /** True during the final New Year loop (23:54:45 MMT through 00:03:05.02 MMT) */
+  isFinalNewYearLoop: boolean;
+  /** Number of loop wraps remaining before the final 23:54:45 MMT run begins (0 once in/past final loop) */
+  loopsUntilFinalDrop: number;
 }

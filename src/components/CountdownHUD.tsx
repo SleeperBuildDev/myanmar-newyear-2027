@@ -2,14 +2,12 @@ import { useEffect, useRef } from 'react';
 import gsap from 'gsap';
 import { Flame, Music2, Radio, RotateCcw, ShieldAlert } from 'lucide-react';
 import type { CountdownStage, Language, PreviewMode } from '../types/countdown';
-import { formatHMS } from '../lib/beatSyncMath';
 import { TRANSLATIONS } from '../i18n/translations';
 
 export interface CountdownHUDProps {
   lang: Language;
   stage: CountdownStage;
   secondsRemaining: number;
-  secondsUntilSongStart: number;
   previewMode: PreviewMode;
   onExitPreview: () => void;
   reducedMotion: boolean;
@@ -19,7 +17,6 @@ export function CountdownHUD({
   lang,
   stage,
   secondsRemaining,
-  secondsUntilSongStart,
   previewMode,
   onExitPreview,
   reducedMotion,
@@ -143,7 +140,7 @@ export function CountdownHUD({
         };
       default:
         return {
-          caption: `${t.countdown.calmPrefix} (${t.countdown.calmIn} ${formatHMS(secondsUntilSongStart)})`,
+          caption: t.countdown.calmPrefix,
           icon: Radio,
           borderClass: 'border-[#22ECFF]/26',
           digitClass: 'text-[#F2F8FF] drop-shadow-[0_0_16px_rgba(34,236,255,0.24)]',

@@ -109,22 +109,25 @@ export function App() {
     };
   }, []);
 
-  // Subscribe to AudioSyncEngine + attach one-time first-tap silent auto-arm
+  // Subscribe to AudioSyncEngine + initialize immediate continuous phase-locked autoplay + first-tap unlock
   useEffect(() => {
     const unsub = audioSyncEngine.subscribe(setAudioState);
-    const cleanupAutoArm = audioSyncEngine.initAutoArm(() => {
+    const cleanupAutoplay = audioSyncEngine.initAutoplay(() => {
       const p = previewRef.current;
       const effNow = p.mode === 'live' ? getSyncedNowMs() : Date.now();
       const effTarget = p.mode === 'live' ? TARGET_NEW_YEAR_MS : p.targetMs;
-      return computeSyncSnapshot(effNow, effTarget).desiredTrackTimeSec;
+      return {
+        snapshot: computeSyncSnapshot(effNow, effTarget),
+        isPreview: p.mode !== 'live',
+      };
     });
     return () => {
-      cleanupAutoArm();
+      cleanupAutoplay();
       unsub();
     };
   }, []);
 
-  // High-frequency 50ms sync heartbeat driving both Countdown & AudioSyncEngine
+  // High-frequency 50ms sync heartbeat driving both Countdown & continuous phase-locked AudioSyncEngine
   useEffect(() => {
     const tick = () => {
       const p = previewRef.current;
@@ -133,7 +136,7 @@ export function App() {
       setNowMs(effNow);
 
       const snap = computeSyncSnapshot(effNow, effTarget);
-      audioSyncEngine.syncToClock(snap.desiredTrackTimeSec, snap.secondsRemaining);
+      audioSyncEngine.syncToClock(snap, p.mode !== 'live');
     };
 
     tick();
@@ -177,8 +180,11 @@ export function App() {
     const effNow = p.mode === 'live' ? getSyncedNowMs() : Date.now();
     const effTarget = p.mode === 'live' ? TARGET_NEW_YEAR_MS : p.targetMs;
     const snap = computeSyncSnapshot(effNow, effTarget);
-    void audioSyncEngine.armAudio(
-      snap.isTrackWindowActive ? snap.desiredTrackTimeSec : undefined,
+    void audioSyncEngine.startSyncedLoop(
+      snap.desiredTrackTimeSec,
+      snap.isFinalNewYearLoop,
+      p.mode !== 'live',
+      snap.secondsRemaining,
     );
   }, []);
 
@@ -187,7 +193,7 @@ export function App() {
     const effNow = p.mode === 'live' ? getSyncedNowMs() : Date.now();
     const effTarget = p.mode === 'live' ? TARGET_NEW_YEAR_MS : p.targetMs;
     const snap = computeSyncSnapshot(effNow, effTarget);
-    void audioSyncEngine.toggleMute(snap.desiredTrackTimeSec);
+    void audioSyncEngine.toggleMute(snap, p.mode !== 'live');
   }, []);
 
   const handleStartPreview20s = useCallback(() => {
@@ -226,7 +232,7 @@ export function App() {
     setDropTriggeredAtMs(liveSnap.stage === 'celebration' ? Date.now() : null);
     setCelebrationMinimized(false);
     setNowMs(liveNow);
-    audioSyncEngine.resetToStandby(liveSnap.desiredTrackTimeSec);
+    audioSyncEngine.returnToLiveLoop(liveSnap);
   }, []);
 
   return (
@@ -270,7 +276,6 @@ export function App() {
             lang={lang}
             stage={snapshot.stage}
             secondsRemaining={snapshot.secondsRemaining}
-            secondsUntilSongStart={snapshot.secondsUntilSongStart}
             previewMode={previewMode}
             onExitPreview={handleExitPreview}
             reducedMotion={reducedMotion}

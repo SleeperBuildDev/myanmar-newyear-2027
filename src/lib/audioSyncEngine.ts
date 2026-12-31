@@ -1,18 +1,26 @@
 /**
- * Myanmar New Year 2027 — Precision 5:15 (315.0s) Beat-Drop Audio Sync Engine
- * - Loads strict CBR 160k MP3 (`assets/newyear-drop-track.mp3`, 500.02s duration, beat drop at 315.0s).
- * - Mobile autoplay priming inside user gesture so phones armed before 23:54:45 MMT start automatically
- *   at the exact millisecond the buildup window opens!
- * - Zero-stutter pre-drop precision lock (T-12s..T-10s) so 10..1 -> 00:00:00 (5:15) plays 100% smoothly!
- * - Live Web Audio AnalyserNode feeding `energyLevel` (0..1) and `bassLevel` (0..1) to 3D Fireworks & EQ.
+ * Myanmar New Year 2027 — Continuous Phase-Locked 5:15 Beat-Drop Audio Sync Engine
+ * - Loops `assets/newyear-drop-track.mp3` (exact 500.018503s CBR 160k MP3) continuously RIGHT NOW
+ *   at `((315.0 - secondsRemaining) mod L + L) mod L` so every wrap lands cleanly on `0:00` at
+ *   `23:54:45.000 MMT` and slams dead-on `5:15.0` at `2027-01-01 00:00:00.000 MMT`!
+ * - Immediate autoplay attempt on mount + seamless first-tap unlock (with `[data-sound-toggle]` guard).
+ * - Circular modular drift correction (`circularTrackDriftSec`) ignoring the ±0.7s wrap seam.
+ * - Smooth volume staging: `0.55` during calm evening loops -> `0.85` final 5:15 run / preview -> `0.95` drop.
+ * - Pauses cleanly when `document.hidden` and snaps right back to live phase-locked time on return.
  */
 
-import type { AudioSyncPhase, AudioSyncState } from '../types/countdown';
-import { BEAT_DROP_SEC, TRACK_DURATION_SEC } from './beatSyncMath';
+import type { AudioSyncPhase, AudioSyncState, SyncSnapshot } from '../types/countdown';
+import {
+  BEAT_DROP_SEC,
+  TRACK_DURATION_SEC,
+  circularTrackDriftSec,
+} from './beatSyncMath';
 
 const AUDIO_ELEMENT_ID = 'ny2027-drop-audio';
+const CALM_LOOP_VOLUME = 0.55;
 const BUILDUP_VOLUME = 0.85;
 const DROP_VOLUME = 0.95;
+const WRAP_SEAM_GUARD_SEC = 0.7;
 
 class AudioSyncEngine {
   private audio: HTMLAudioElement | null = null;
@@ -25,11 +33,17 @@ class AudioSyncEngine {
   private muted = false;
   private playPending = false;
   private preDropLocked = false;
+  private playToken = 0;
   private lastSeekAtMs = 0;
   private fadeRafId: number | null = null;
-  private currentTargetVol = BUILDUP_VOLUME;
+  private currentTargetVol = CALM_LOOP_VOLUME;
 
-  private autoArmCleanup: (() => void) | null = null;
+  private autoUnlockCleanup: (() => void) | null = null;
+  private visibilityCleanup: (() => void) | null = null;
+  private getLatestSyncTarget: (() => {
+    snapshot: SyncSnapshot;
+    isPreview: boolean;
+  }) | null = null;
   private initializedCount = 0;
 
   private state: AudioSyncState = {
@@ -71,15 +85,33 @@ class AudioSyncEngine {
     return `${normalized}assets/newyear-drop-track.mp3`;
   }
 
+  private computeTargetVolume(
+    desiredTrackTimeSec: number,
+    isFinalNewYearLoop: boolean,
+    isPreview: boolean,
+    secondsRemaining: number,
+  ): number {
+    if (secondsRemaining <= 0 && (isFinalNewYearLoop || isPreview)) {
+      return DROP_VOLUME;
+    }
+    if (isFinalNewYearLoop || isPreview) {
+      return desiredTrackTimeSec >= BEAT_DROP_SEC ? DROP_VOLUME : BUILDUP_VOLUME;
+    }
+    return CALM_LOOP_VOLUME;
+  }
+
   public ensureAudioElement(): HTMLAudioElement | null {
     if (typeof window === 'undefined' || typeof document === 'undefined') return null;
 
     if (this.audio && document.contains(this.audio)) {
+      this.audio.loop = true;
       return this.audio;
     }
 
     const existing = document.getElementById(AUDIO_ELEMENT_ID) as HTMLAudioElement | null;
     if (existing) {
+      existing.loop = true;
+      existing.preload = 'auto';
       this.audio = existing;
       return existing;
     }
@@ -87,11 +119,12 @@ class AudioSyncEngine {
     const audio = document.createElement('audio');
     audio.id = AUDIO_ELEMENT_ID;
     audio.setAttribute('data-role', 'ny2027-track');
+    audio.loop = true;
     audio.preload = 'auto';
     audio.crossOrigin = 'anonymous';
     audio.setAttribute('playsinline', '');
     audio.src = this.getTrackUrl();
-    audio.volume = BUILDUP_VOLUME;
+    audio.volume = CALM_LOOP_VOLUME;
     audio.muted = false;
     audio.style.display = 'none';
     document.body.appendChild(audio);
@@ -102,9 +135,9 @@ class AudioSyncEngine {
 
   /**
    * Connects AnalyserNode ONLY after AudioContext is running inside a user gesture
-   * so a suspended AudioContext can never silence HTMLAudioElement playback.
+   * so a suspended AudioContext never silences `<audio>`.
    */
-  private async ensureAnalyserInGesture(): Promise<void> {
+  private async ensureAnalyser(): Promise<void> {
     if (typeof window === 'undefined' || !this.audio) return;
     const AudioCtx =
       window.AudioContext ||
@@ -130,7 +163,7 @@ class AudioSyncEngine {
         this.sourceNodeConnected = true;
       }
     } catch {
-      // Graceful fallback — keep native <audio> playback working cleanly without AnalyserNode
+      // Keep native <audio> playback uninterrupted
     }
   }
 
@@ -168,54 +201,112 @@ class AudioSyncEngine {
     this.fadeRafId = window.requestAnimationFrame(step);
   }
 
-  private clearAutoArmListeners(): void {
-    if (this.autoArmCleanup) {
-      this.autoArmCleanup();
-      this.autoArmCleanup = null;
+  private clearUnlockListeners(): void {
+    if (this.autoUnlockCleanup) {
+      this.autoUnlockCleanup();
+      this.autoUnlockCleanup = null;
     }
   }
 
-  /**
-   * Attaches a one-time silent auto-arm listener on the user's first page interaction
-   * (skipping explicit Sound Toggle / Preview buttons so they handle their own exact gesture).
-   */
-  public initAutoArm(getDesiredTrackTimeSec: () => number): () => void {
-    this.initializedCount += 1;
-    this.ensureAudioElement();
-
-    if (typeof window !== 'undefined' && !this.autoArmCleanup && !this.armed && !this.muted) {
-      const onFirstGesture = (ev: PointerEvent) => {
-        if (this.armed || this.muted) {
-          this.clearAutoArmListeners();
-          return;
-        }
-        const target = ev.target as Element | null;
-        if (
-          target?.closest?.('[data-sound-toggle="true"]') ||
-          target?.closest?.('[data-audio-action="true"]')
-        ) {
-          return;
-        }
-        this.clearAutoArmListeners();
-        const desired = getDesiredTrackTimeSec();
-        void this.armAudio(desired >= 0 && desired < TRACK_DURATION_SEC ? desired : undefined);
-      };
-
-      window.addEventListener('pointerdown', onFirstGesture, { capture: true, passive: true });
-      this.autoArmCleanup = () => {
-        window.removeEventListener('pointerdown', onFirstGesture, { capture: true });
-      };
+  private attachUnlockListeners(): void {
+    if (typeof window === 'undefined' || this.autoUnlockCleanup || this.armed || this.muted) {
+      return;
     }
 
-    return () => {
-      this.initializedCount = Math.max(0, this.initializedCount - 1);
-      if (this.initializedCount === 0) {
-        this.clearAutoArmListeners();
-        this.cancelFade();
-        if (this.audio && !this.audio.paused) {
-          this.audio.pause();
-        }
+    const onFirstPointerDown = (ev: PointerEvent) => {
+      if (this.armed || this.muted) {
+        this.clearUnlockListeners();
+        return;
       }
+      const target = ev.target as Element | null;
+      if (
+        target?.closest?.('[data-sound-toggle="true"]') ||
+        target?.closest?.('[data-audio-action="true"]')
+      ) {
+        return;
+      }
+      this.clearUnlockListeners();
+      const info = this.getLatestSyncTarget?.();
+      const seekSec = info?.snapshot.desiredTrackTimeSec ?? 0;
+      const targetVol = info
+        ? this.computeTargetVolume(
+            info.snapshot.desiredTrackTimeSec,
+            info.snapshot.isFinalNewYearLoop,
+            info.isPreview,
+            info.snapshot.secondsRemaining,
+          )
+        : CALM_LOOP_VOLUME;
+      void this.playAtOffset(seekSec, targetVol);
+    };
+
+    const onFirstKeyDown = (ev: KeyboardEvent) => {
+      if (this.armed || this.muted) {
+        this.clearUnlockListeners();
+        return;
+      }
+      const target = ev.target as Element | null;
+      if (
+        target?.closest?.('[data-sound-toggle="true"]') ||
+        target?.closest?.('[data-audio-action="true"]')
+      ) {
+        return;
+      }
+      this.clearUnlockListeners();
+      const info = this.getLatestSyncTarget?.();
+      const seekSec = info?.snapshot.desiredTrackTimeSec ?? 0;
+      const targetVol = info
+        ? this.computeTargetVolume(
+            info.snapshot.desiredTrackTimeSec,
+            info.snapshot.isFinalNewYearLoop,
+            info.isPreview,
+            info.snapshot.secondsRemaining,
+          )
+        : CALM_LOOP_VOLUME;
+      void this.playAtOffset(seekSec, targetVol);
+    };
+
+    window.addEventListener('pointerdown', onFirstPointerDown, { capture: true, passive: true });
+    window.addEventListener('keydown', onFirstKeyDown, { capture: true, passive: true });
+
+    this.autoUnlockCleanup = () => {
+      window.removeEventListener('pointerdown', onFirstPointerDown, { capture: true });
+      window.removeEventListener('keydown', onFirstKeyDown, { capture: true });
+    };
+  }
+
+  private attachVisibilityHandler(): void {
+    if (typeof document === 'undefined' || this.visibilityCleanup) return;
+
+    const onVisibilityChange = () => {
+      const audio = this.audio;
+      if (!audio) return;
+
+      if (document.hidden) {
+        if (!audio.paused) {
+          audio.pause();
+        }
+        return;
+      }
+
+      // Returned to foreground: snap right back to exact live phase-locked offset!
+      if (this.armed && !this.muted) {
+        const info = this.getLatestSyncTarget?.();
+        const seekSec = info?.snapshot.desiredTrackTimeSec ?? audio.currentTime;
+        const targetVol = info
+          ? this.computeTargetVolume(
+              info.snapshot.desiredTrackTimeSec,
+              info.snapshot.isFinalNewYearLoop,
+              info.isPreview,
+              info.snapshot.secondsRemaining,
+            )
+          : CALM_LOOP_VOLUME;
+        void this.playAtOffset(seekSec, targetVol);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    this.visibilityCleanup = () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }
 
@@ -249,133 +340,234 @@ class AudioSyncEngine {
   }
 
   /**
-   * Unlocks browser audio policy cleanly inside a user gesture.
-   * - If `immediateSeekSec` is inside `[0, TRACK_DURATION_SEC)`, seeks accurately and plays immediately.
-   * - Otherwise primes `<audio>` silently (`muted -> play -> pause -> unmuted`) for exact 23:54:45 MMT launch!
+   * Initializes continuous phase-locked autoplay + visibility lifecycle.
+   * Attempts immediate playback on mount; if blocked by autoplay policy, arms one-time
+   * first-tap/keydown unlock so the song starts at the exact live phase offset on first touch!
    */
-  public async armAudio(immediateSeekSec?: number): Promise<boolean> {
-    this.clearAutoArmListeners();
-    const audio = this.ensureAudioElement();
-    if (!audio) return false;
+  public initAutoplay(
+    getSyncTarget: () => { snapshot: SyncSnapshot; isPreview: boolean },
+  ): () => void {
+    this.initializedCount += 1;
+    this.getLatestSyncTarget = getSyncTarget;
+    this.ensureAudioElement();
+    this.attachVisibilityHandler();
 
-    this.armed = true;
-    this.muted = false;
-    this.preDropLocked = false;
-
-    await this.ensureAnalyserInGesture();
-
-    const shouldPlayImmediately =
-      typeof immediateSeekSec === 'number' &&
-      Number.isFinite(immediateSeekSec) &&
-      immediateSeekSec >= 0 &&
-      immediateSeekSec < TRACK_DURATION_SEC;
-
-    if (shouldPlayImmediately) {
-      const seekSec = Math.max(0, Math.min(TRACK_DURATION_SEC - 0.2, immediateSeekSec));
-      this.playPending = true;
-      try {
-        await this.waitForMetadata(audio);
-        audio.muted = false;
-        const targetVol = seekSec >= BEAT_DROP_SEC ? DROP_VOLUME : BUILDUP_VOLUME;
-        audio.volume = 0.22;
-        try {
-          audio.currentTime = seekSec;
-        } catch {
-          // retry seek after play if media needed buffering
-        }
-        this.lastSeekAtMs = performance.now();
-        await audio.play();
-        if (Math.abs(audio.currentTime - seekSec) > 0.35 && audio.readyState >= 2) {
-          audio.currentTime = seekSec;
-        }
-        this.fadeVolume(targetVol, 900);
-      } catch {
-        // Keep armed=true so next gesture or sync tick retries cleanly
-      } finally {
-        this.playPending = false;
-      }
-    } else {
-      // Standby priming before 23:54:45 MMT so mobile Chrome/Safari permits automatic launch at T-315s
-      try {
-        audio.muted = true;
-        await audio.play();
-        audio.pause();
-        if (audio.readyState >= 1) {
-          audio.currentTime = 0;
-        }
-      } catch {
-        // Some browsers allow unprimed play later or on next tap
-      } finally {
-        audio.muted = false;
-        audio.volume = BUILDUP_VOLUME;
-      }
+    if (!this.muted && !this.armed) {
+      this.attachUnlockListeners();
+      void this.tryAutoplayOnMount();
     }
 
-    const phase: AudioSyncPhase = shouldPlayImmediately
-      ? immediateSeekSec! >= BEAT_DROP_SEC
-        ? 'beat_drop_live'
-        : 'synced_buildup'
-      : 'armed_standby';
-
-    this.emit({
-      armed: true,
-      muted: false,
-      isPlaying: !audio.paused,
-      trackTimeSec: audio.currentTime || 0,
-      phase,
-    });
-    return true;
+    return () => {
+      this.initializedCount = Math.max(0, this.initializedCount - 1);
+      if (this.initializedCount === 0) {
+        this.clearUnlockListeners();
+        if (this.visibilityCleanup) {
+          this.visibilityCleanup();
+          this.visibilityCleanup = null;
+        }
+        this.cancelFade();
+        if (this.audio && !this.audio.paused) {
+          this.audio.pause();
+        }
+      }
+    };
   }
 
-  /**
-   * Forces an immediate jump to a specific preview track position (e.g. 295.0s = 4:55 for 20s preview, or 0.0s for full 5:15).
-   */
-  public async startPreviewAt(trackTimeSec: number): Promise<boolean> {
-    this.preDropLocked = false;
-    return this.armAudio(Math.max(0, Math.min(TRACK_DURATION_SEC - 0.5, trackTimeSec)));
-  }
+  private async tryAutoplayOnMount(): Promise<void> {
+    if (this.muted || this.armed || typeof document === 'undefined' || document.hidden) {
+      return;
+    }
 
-  /**
-   * Stops active playback when exiting preview back to live standby (keeps armed state cleanly!).
-   */
-  public resetToStandby(liveDesiredTrackTimeSec: number): void {
-    this.preDropLocked = false;
-    this.cancelFade();
-    const audio = this.audio;
-    if (audio && liveDesiredTrackTimeSec < 0) {
-      if (!audio.paused) audio.pause();
+    const token = ++this.playToken;
+    const audio = this.ensureAudioElement();
+    const info = this.getLatestSyncTarget?.();
+    if (!audio || !info) return;
+
+    const { snapshot, isPreview } = info;
+    const targetVol = this.computeTargetVolume(
+      snapshot.desiredTrackTimeSec,
+      snapshot.isFinalNewYearLoop,
+      isPreview,
+      snapshot.secondsRemaining,
+    );
+
+    try {
+      await this.waitForMetadata(audio, 2200);
+      if (token !== this.playToken || this.muted || this.armed || document.hidden) return;
+      const latest = this.getLatestSyncTarget?.();
+      const seekSec = Math.max(
+        0,
+        Math.min(
+          TRACK_DURATION_SEC - 0.15,
+          latest?.snapshot.desiredTrackTimeSec ?? snapshot.desiredTrackTimeSec,
+        ),
+      );
+      audio.loop = true;
+      audio.muted = false;
+      audio.volume = targetVol;
       if (audio.readyState >= 1) {
         try {
-          audio.currentTime = 0;
+          audio.currentTime = seekSec;
         } catch {
           // ignore
         }
       }
+      this.lastSeekAtMs = performance.now();
+      await audio.play();
+      if (token !== this.playToken || this.muted) {
+        if (this.muted && !audio.paused) audio.pause();
+        return;
+      }
+      this.armed = true;
+      this.clearUnlockListeners();
       this.emit({
-        isPlaying: false,
-        trackTimeSec: 0,
-        desiredTrackTimeSec: liveDesiredTrackTimeSec,
-        driftMs: 0,
-        phase: this.armed ? 'armed_standby' : 'waiting_to_arm',
-        energyLevel: 0,
-        bassLevel: 0,
+        armed: true,
+        muted: false,
+        isPlaying: true,
+        trackTimeSec: audio.currentTime || seekSec,
+        phase:
+          (latest?.snapshot.secondsRemaining ?? snapshot.secondsRemaining) <= 0
+            ? 'beat_drop_live'
+            : 'synced_buildup',
       });
+    } catch {
+      // Blocked by browser autoplay policy — stay cleanly armed for first-tap unlock
+      if (token === this.playToken && !this.armed && !this.muted && audio.paused) {
+        this.attachUnlockListeners();
+      }
     }
   }
 
-  public async toggleMute(currentDesiredTrackTimeSec: number): Promise<boolean> {
-    this.clearAutoArmListeners();
-    if (!this.armed) {
-      await this.armAudio(
-        currentDesiredTrackTimeSec >= 0 && currentDesiredTrackTimeSec < TRACK_DURATION_SEC
-          ? currentDesiredTrackTimeSec
-          : undefined,
+  private async playAtOffset(trackTimeSec: number, targetVol: number): Promise<boolean> {
+    this.clearUnlockListeners();
+    const audio = this.ensureAudioElement();
+    if (!audio) return false;
+
+    const token = ++this.playToken;
+    this.armed = true;
+    this.muted = false;
+    this.preDropLocked = false;
+    this.playPending = true;
+
+    const clampedSeek = Math.max(0, Math.min(TRACK_DURATION_SEC - 0.15, trackTimeSec));
+    try {
+      // Trigger audio.play() SYNCHRONOUSLY inside the user gesture (critical for iOS Safari & Telegram WebView)
+      audio.loop = true;
+      audio.muted = false;
+      audio.volume = audio.readyState >= 1 ? Math.min(0.25, targetVol) : 0.01;
+      if (audio.readyState >= 1) {
+        try {
+          audio.currentTime = clampedSeek;
+        } catch {
+          // retry right after play resolves
+        }
+      }
+      this.lastSeekAtMs = performance.now();
+      const playPromise = audio.play();
+
+      // Resume/attach Web Audio Analyser in parallel without blocking play() gesture token
+      void this.ensureAnalyser();
+
+      await playPromise;
+      if (token !== this.playToken || this.muted) {
+        if (this.muted && !audio.paused) audio.pause();
+        return false;
+      }
+
+      // Guarantee exact phase-locked seek once metadata & decoder frame are active
+      const latestInfo = this.getLatestSyncTarget?.();
+      const expectedSec = latestInfo ? latestInfo.snapshot.desiredTrackTimeSec : clampedSeek;
+      const postDrift = Math.abs(
+        circularTrackDriftSec(expectedSec, audio.currentTime, TRACK_DURATION_SEC),
       );
-      return true;
+      if (postDrift > 0.25 && audio.readyState >= 1) {
+        try {
+          audio.currentTime = Math.max(0, Math.min(TRACK_DURATION_SEC - 0.15, expectedSec));
+          this.lastSeekAtMs = performance.now();
+        } catch {
+          // next syncToClock tick will tighten if needed
+        }
+      }
+      this.fadeVolume(targetVol, 850);
+    } catch {
+      // Retry cleanly on next sync tick if temporarily interrupted
+    } finally {
+      if (token === this.playToken) {
+        this.playPending = false;
+      }
+    }
+
+    if (token !== this.playToken) return false;
+
+    const latestAfter = this.getLatestSyncTarget?.();
+    const isDropLive =
+      (latestAfter?.snapshot.secondsRemaining ?? 1) <= 0 || clampedSeek >= BEAT_DROP_SEC;
+    this.emit({
+      armed: true,
+      muted: false,
+      isPlaying: !audio.paused,
+      trackTimeSec: audio.currentTime || clampedSeek,
+      phase: isDropLive ? 'beat_drop_live' : 'synced_buildup',
+    });
+    return !audio.paused;
+  }
+
+  /** Starts/unlocks phase-locked continuous loop right inside a user tap */
+  public async startSyncedLoop(
+    desiredTrackTimeSec: number,
+    isFinalNewYearLoop: boolean,
+    isPreview: boolean,
+    secondsRemaining: number,
+  ): Promise<boolean> {
+    const targetVol = this.computeTargetVolume(
+      desiredTrackTimeSec,
+      isFinalNewYearLoop,
+      isPreview,
+      secondsRemaining,
+    );
+    return this.playAtOffset(desiredTrackTimeSec, targetVol);
+  }
+
+  /** Jumps directly to a preview track offset (e.g. 295.0s = 4:55 for 20s preview, or 0.0s for full 5:15) */
+  public async startPreviewAt(trackTimeSec: number): Promise<boolean> {
+    const targetVol = trackTimeSec >= BEAT_DROP_SEC ? DROP_VOLUME : BUILDUP_VOLUME;
+    return this.playAtOffset(trackTimeSec, targetVol);
+  }
+
+  /** Smoothly snaps playback back to the live phase-locked loop when exiting Preview mode */
+  public returnToLiveLoop(snapshot: SyncSnapshot): void {
+    this.preDropLocked = false;
+    const targetVol = this.computeTargetVolume(
+      snapshot.desiredTrackTimeSec,
+      snapshot.isFinalNewYearLoop,
+      false,
+      snapshot.secondsRemaining,
+    );
+    if (!this.armed || this.muted) {
+      this.emit({
+        desiredTrackTimeSec: snapshot.desiredTrackTimeSec,
+        driftMs: 0,
+      });
+      return;
+    }
+    void this.playAtOffset(snapshot.desiredTrackTimeSec, targetVol);
+  }
+
+  public async toggleMute(snapshot: SyncSnapshot, isPreview: boolean): Promise<boolean> {
+    this.clearUnlockListeners();
+    if (!this.armed) {
+      return this.startSyncedLoop(
+        snapshot.desiredTrackTimeSec,
+        snapshot.isFinalNewYearLoop,
+        isPreview,
+        snapshot.secondsRemaining,
+      );
     }
 
     if (!this.muted) {
+      this.playToken += 1;
       this.muted = true;
+      this.playPending = false;
       this.cancelFade();
       if (this.audio) {
         this.audio.muted = true;
@@ -390,29 +582,15 @@ class AudioSyncEngine {
       return false;
     }
 
-    // Unmute & re-lock cleanly
-    this.muted = false;
-    this.preDropLocked = false;
-    await this.ensureAnalyserInGesture();
-
-    if (this.audio) {
-      this.audio.muted = false;
-      if (
-        currentDesiredTrackTimeSec >= 0 &&
-        currentDesiredTrackTimeSec < TRACK_DURATION_SEC
-      ) {
-        await this.armAudio(currentDesiredTrackTimeSec);
-        return true;
-      }
-    }
-
-    this.emit({ muted: false });
-    return true;
+    // Unmute & snap cleanly to live phase-locked offset
+    return this.startSyncedLoop(
+      snapshot.desiredTrackTimeSec,
+      snapshot.isFinalNewYearLoop,
+      isPreview,
+      snapshot.secondsRemaining,
+    );
   }
 
-  /**
-   * Samples live FFT `energyLevel` (0..1) and `bassLevel` (0..1) for 3D Fireworks & EQ.
-   */
   public sampleAudioLevels(desiredTrackTimeSec: number): { energyLevel: number; bassLevel: number } {
     const audio = this.audio;
     if (!audio || audio.paused || this.muted || !this.armed) {
@@ -437,26 +615,25 @@ class AudioSyncEngine {
       }
     }
 
-    // Smooth musical fallback pulse (if AnalyserNode unavailable or headless silent output)
+    // Musical pulse fallback if AnalyserNode unavailable or headless muted output
     const t = audio.currentTime || Math.max(0, desiredTrackTimeSec);
     const beatPhase = (t * 2.13) % 1;
-    const isPostDrop = t >= BEAT_DROP_SEC;
+    const isDropSection = t >= BEAT_DROP_SEC;
     const kick = Math.pow(Math.max(0, 1 - beatPhase * 2.6), 2);
-    const bassLevel = isPostDrop ? 0.35 + kick * 0.65 : 0.16 + kick * 0.42;
-    const energyLevel = isPostDrop ? 0.48 + kick * 0.48 : 0.24 + kick * 0.35;
     return {
-      energyLevel: Math.min(1, energyLevel),
-      bassLevel: Math.min(1, bassLevel),
+      energyLevel: Math.min(1, isDropSection ? 0.48 + kick * 0.48 : 0.24 + kick * 0.36),
+      bassLevel: Math.min(1, isDropSection ? 0.36 + kick * 0.64 : 0.16 + kick * 0.42),
     };
   }
 
   /**
-   * Synchronizes `<audio>` playback strictly to `desiredTrackTimeSec` (`315.0 - secondsRemaining`).
-   * - Never spams seeks when `readyState < 2`.
-   * - Performs one crisp pre-drop lock at T-12s..T-10s so final `10..1 -> 00:00:00 (5:15)` is stutter-free!
+   * Synchronizes continuous looping `<audio>` strictly to `snapshot.desiredTrackTimeSec`
+   * using circular modular drift (`circularTrackDriftSec`), ignoring the ±0.7s wrap seam
+   * and locking precisely before the final 10s so `5:15` lands stutter-free on `00:00:00 MMT`.
    */
-  public syncToClock(desiredTrackTimeSec: number, secondsRemaining: number): AudioSyncState {
+  public syncToClock(snapshot: SyncSnapshot, isPreview: boolean): AudioSyncState {
     const audio = this.ensureAudioElement();
+    const { desiredTrackTimeSec, secondsRemaining, isFinalNewYearLoop } = snapshot;
     const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     if (secondsRemaining > 14) {
@@ -466,47 +643,21 @@ class AudioSyncEngine {
     let phase: AudioSyncPhase = 'waiting_to_arm';
     if (!this.armed) {
       phase = 'waiting_to_arm';
-    } else if (desiredTrackTimeSec < 0) {
-      phase = 'armed_standby';
-    } else if (desiredTrackTimeSec >= TRACK_DURATION_SEC) {
-      phase = 'finished';
-    } else if (desiredTrackTimeSec >= BEAT_DROP_SEC) {
+    } else if (secondsRemaining <= 0) {
       phase = 'beat_drop_live';
     } else {
       phase = 'synced_buildup';
     }
 
-    if (!audio || !this.armed || this.muted) {
-      if (audio && !audio.paused) audio.pause();
-      this.emit({
-        armed: this.armed,
-        muted: this.muted,
-        isPlaying: false,
-        trackTimeSec: audio?.currentTime ?? 0,
-        desiredTrackTimeSec,
-        driftMs: 0,
-        phase,
-        energyLevel: 0,
-        bassLevel: 0,
-      });
-      return this.state;
-    }
-
-    // Outside active track window
-    if (desiredTrackTimeSec < 0 || desiredTrackTimeSec >= TRACK_DURATION_SEC) {
-      if (!audio.paused) audio.pause();
-      if (desiredTrackTimeSec < 0 && audio.readyState >= 1 && audio.currentTime > 0.2) {
-        try {
-          audio.currentTime = 0;
-        } catch {
-          // ignore
-        }
+    if (!audio || !this.armed || this.muted || (typeof document !== 'undefined' && document.hidden)) {
+      if (audio && !audio.paused && (this.muted || !this.armed)) {
+        audio.pause();
       }
       this.emit({
         armed: this.armed,
         muted: this.muted,
         isPlaying: false,
-        trackTimeSec: desiredTrackTimeSec < 0 ? 0 : TRACK_DURATION_SEC,
+        trackTimeSec: desiredTrackTimeSec,
         desiredTrackTimeSec,
         driftMs: 0,
         phase,
@@ -516,20 +667,28 @@ class AudioSyncEngine {
       return this.state;
     }
 
-    // Smooth volume boost right onto the 5:15 Beat Drop (0.85 -> 0.95)
-    const desiredVol = desiredTrackTimeSec >= BEAT_DROP_SEC ? DROP_VOLUME : BUILDUP_VOLUME;
+    audio.loop = true;
+
+    // Smooth volume staging across calm loops (0.55) -> final run/preview (0.85) -> beat drop (0.95)
+    const desiredVol = this.computeTargetVolume(
+      desiredTrackTimeSec,
+      isFinalNewYearLoop,
+      isPreview,
+      secondsRemaining,
+    );
     if (!audio.paused && Math.abs(this.currentTargetVol - desiredVol) > 0.02) {
-      this.fadeVolume(desiredVol, 600);
+      this.fadeVolume(desiredVol, 900);
     }
 
-    // Start playback if paused inside [0, TRACK_DURATION_SEC)
+    // Start playing if paused while armed & visible
     if (audio.paused && !this.playPending) {
       if (audio.readyState >= 1) {
         this.playPending = true;
         audio.muted = false;
-        audio.volume = 0.2;
+        audio.volume = Math.min(0.22, desiredVol);
+        const seekSec = Math.max(0, Math.min(TRACK_DURATION_SEC - 0.15, desiredTrackTimeSec));
         try {
-          audio.currentTime = desiredTrackTimeSec;
+          audio.currentTime = seekSec;
         } catch {
           // ignore
         }
@@ -540,10 +699,10 @@ class AudioSyncEngine {
             if (this.ctx?.state === 'suspended') {
               void this.ctx.resume().catch(() => {});
             }
-            this.fadeVolume(desiredVol, 1200);
+            this.fadeVolume(desiredVol, 950);
           })
           .catch(() => {
-            // Browser blocked unexpected play — stay cleanly armed
+            // Stay cleanly armed
           })
           .finally(() => {
             this.playPending = false;
@@ -556,34 +715,51 @@ class AudioSyncEngine {
         }
       }
     } else if (!audio.paused && audio.readyState >= 2 && !audio.seeking) {
-      // Drift monitoring & precision lock
-      const driftSec = audio.currentTime - desiredTrackTimeSec;
-      const absDrift = Math.abs(driftSec);
+      // Ignore tiny seam wrap zone (< 0.7s from start/end) so natural browser loop never double-seeks
+      const nearWrapSeam =
+        desiredTrackTimeSec < WRAP_SEAM_GUARD_SEC ||
+        desiredTrackTimeSec > TRACK_DURATION_SEC - WRAP_SEAM_GUARD_SEC;
 
-      if (secondsRemaining <= 12 && secondsRemaining >= 10) {
-        // Precision pre-drop lock before final 10 seconds begin
-        if (!this.preDropLocked && absDrift > 0.1 && nowPerf - this.lastSeekAtMs > 500) {
-          audio.currentTime = desiredTrackTimeSec;
-          this.lastSeekAtMs = nowPerf;
-          this.preDropLocked = true;
-        }
-      } else if (secondsRemaining > 12 || secondsRemaining < -1.5) {
-        // Normal drift snap (> 0.32s)
-        if (absDrift > 0.32 && nowPerf - this.lastSeekAtMs > 850) {
-          audio.currentTime = desiredTrackTimeSec;
-          this.lastSeekAtMs = nowPerf;
-        }
-      } else {
-        // Final 10s -> exact 5:15 drop: ZERO seek stutter unless massive >1.5s tab stall
-        if (absDrift > 1.5 && nowPerf - this.lastSeekAtMs > 1000) {
-          audio.currentTime = desiredTrackTimeSec;
-          this.lastSeekAtMs = nowPerf;
+      if (!nearWrapSeam) {
+        const circularDrift = circularTrackDriftSec(
+          desiredTrackTimeSec,
+          audio.currentTime,
+          TRACK_DURATION_SEC,
+        );
+        const absDrift = Math.abs(circularDrift);
+
+        if ((isFinalNewYearLoop || isPreview) && secondsRemaining <= 12 && secondsRemaining >= 10) {
+          // Precision pre-drop lock at T-12s..T-10s
+          if (!this.preDropLocked && absDrift > 0.1 && nowPerf - this.lastSeekAtMs > 500) {
+            audio.currentTime = desiredTrackTimeSec;
+            this.lastSeekAtMs = nowPerf;
+            this.preDropLocked = true;
+          }
+        } else if (
+          (!isFinalNewYearLoop && !isPreview) ||
+          secondsRemaining > 12 ||
+          secondsRemaining < -1.5
+        ) {
+          // Normal phase-locked loop drift snap (> 0.35s)
+          if (absDrift > 0.35 && nowPerf - this.lastSeekAtMs > 850) {
+            audio.currentTime = desiredTrackTimeSec;
+            this.lastSeekAtMs = nowPerf;
+          }
+        } else {
+          // Final 10s -> exact 5:15 drop: zero seeks unless massive >1.5s stall
+          if (absDrift > 1.5 && nowPerf - this.lastSeekAtMs > 1000) {
+            audio.currentTime = desiredTrackTimeSec;
+            this.lastSeekAtMs = nowPerf;
+          }
         }
       }
     }
 
     const currentSec = audio.currentTime || 0;
-    const driftMs = audio.paused ? 0 : Math.round((currentSec - desiredTrackTimeSec) * 1000);
+    const signedDriftSec = audio.paused
+      ? 0
+      : -circularTrackDriftSec(desiredTrackTimeSec, currentSec, TRACK_DURATION_SEC);
+    const driftMs = Math.round(signedDriftSec * 1000);
     const { energyLevel, bassLevel } = this.sampleAudioLevels(desiredTrackTimeSec);
 
     this.emit({
